@@ -1,0 +1,143 @@
+name: Build MP495 DirectPrint APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "26.1.10909125"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Install Android SDK/NDK components
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;${NDK_VERSION}" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Build libgutenprint for arm64-v8a
+        run: |
+          set -euxo pipefail
+          # исходники Debian/Ubuntu (deb-src)
+          sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake libtool autopoint pkg-config gettext dpkg-dev patchelf
+
+          NDK="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          TARGET=aarch64-linux-android
+          API=24
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export CC="$TOOLCHAIN/bin/${TARGET}${API}-clang"
+          export CXX="$TOOLCHAIN/bin/${TARGET}${API}-clang++"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+          export READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+          mkdir -p /tmp/gp && cd /tmp/gp
+          apt-get source gutenprint
+          cd gutenprint-*
+
+          ./configure --build=x86_64-pc-linux-gnu --host=$TARGET --prefix="$PWD/out" \
+            --disable-nls --without-cups --without-gimp2 --without-gtk2 --disable-maintainer-mode \
+            --enable-shared --disable-static --with-modules=static \
+            CFLAGS="-O2 -fPIC" LDFLAGS="-Wl,-z,max-page-size=16384" \
+            || { tail -n 120 config.log; exit 1; }
+
+          make -C src/main -j"$(nproc)" LDFLAGS="-avoid-version -Wl,-z,max-page-size=16384"
+          make -C src/main install
+          make -C include install
+          LIB="$(readlink -f out/lib/libgutenprint.so)"
+          cp "$LIB" /tmp/gp/libgutenprint.so
+          # Android грузит зависимость по SONAME: имя в APK = libgutenprint.so
+          patchelf --set-soname libgutenprint.so /tmp/gp/libgutenprint.so
+          "$STRIP" --strip-unneeded /tmp/gp/libgutenprint.so
+          "$READELF" -d /tmp/gp/libgutenprint.so | grep -E 'SONAME|NEEDED'
+
+          APP="$GITHUB_WORKSPACE/app/src/main"
+          mkdir -p "$APP/cpp/include" "$APP/cpp/libs/arm64-v8a" "$APP/jniLibs/arm64-v8a"
+          cp -r out/include/* "$APP/cpp/include/"
+          cp /tmp/gp/libgutenprint.so "$APP/cpp/libs/arm64-v8a/libgutenprint.so"
+          cp /tmp/gp/libgutenprint.so "$APP/jniLibs/arm64-v8a/libgutenprint.so"
+
+          test -f "$APP/cpp/include/gutenprint/gutenprint.h"
+
+      # Данные Gutenprint (xml) не зависят от архитектуры: ставим их штатным make install на хосте
+      # и ОБЯЗАТЕЛЬНО проверяем, что stp_init() с ними не падает и находит MP495.
+      - name: Prepare Gutenprint data and verify on host
+        run: |
+          set +e
+          sudo apt-get install -y gdb
+          cd /tmp/gp/gutenprint-*
+          mkdir -p /tmp/hostbuild && cp -r . /tmp/hostbuild/src && cd /tmp/hostbuild/src
+          make distclean >/dev/null 2>&1
+          unset CC CXX AR RANLIB STRIP READELF
+          ./configure --prefix=/tmp/host --disable-nls --without-cups --without-gimp2 --without-gtk2 \
+            --disable-maintainer-mode --enable-shared --disable-static --with-modules=static CFLAGS="-O0 -g" \
+            > /tmp/host-configure.log 2>&1 || { tail -50 /tmp/host-configure.log; exit 1; }
+          make -C src/main -j"$(nproc)" > /tmp/host-make.log 2>&1 || { tail -50 /tmp/host-make.log; exit 1; }
+          make -C src/main install >/dev/null 2>&1
+          make -C include install >/dev/null 2>&1
+          make -C src/xml install > /tmp/host-xml.log 2>&1 || { tail -50 /tmp/host-xml.log; exit 1; }
+
+          cat > /tmp/t.c <<'EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include <gutenprint/gutenprint.h>
+          int main(void) {
+            stp_init();
+            int n = stp_printer_model_count();
+            const stp_printer_t *p = stp_get_printer_by_driver("bjc-MULTIPASS-MP495");
+            printf("printers=%d bjc-MULTIPASS-MP495=%s\n", n, p ? "yes" : "no");
+            return (n > 0 && p) ? 0 : 3;
+          }
+          EOF
+          gcc -g -I/tmp/host/include /tmp/t.c -o /tmp/t -L/tmp/host/lib -lgutenprint -Wl,-rpath,/tmp/host/lib || exit 1
+
+          SRC="$(find /tmp/host/share/gutenprint -maxdepth 2 -type d -name xml | head -1)"
+          echo "Установленные данные: $SRC"
+          DST="$GITHUB_WORKSPACE/app/src/main/assets/gutenprint/xml"
+
+          # Вариант 1: STP_DATA_PATH указывает прямо на папку с xml-файлами
+          rm -rf "$DST"; mkdir -p "$DST"; cp -r "$SRC"/. "$DST"/
+          echo "--- layout 1 (данные прямо в xml/) ---"
+          if STP_DATA_PATH="$DST" /tmp/t; then OK=1; fi
+          # Вариант 2: STP_DATA_PATH указывает на папку, внутри которой лежит xml/
+          if [ -z "$OK" ]; then
+            rm -rf "$DST"; mkdir -p "$DST/xml"; cp -r "$SRC"/. "$DST/xml"/
+            echo "--- layout 2 (данные в xml/xml/) ---"
+            if STP_DATA_PATH="$DST" /tmp/t; then OK=1; fi
+          fi
+          if [ -z "$OK" ]; then
+            echo "!!! stp_init падает или MP495 не найден. Стек:"
+            STP_DATA_PATH="$DST" gdb -batch -ex run -ex bt /tmp/t 2>&1 | tail -20
+            find "$DST" -maxdepth 2 | head -40
+            exit 1
+          fi
+          find "$DST" \( -name 'Makefile*' -o -name '*.in' \) -delete
+          echo "Данные для APK:"; find "$DST" -maxdepth 2 | head -30; du -sh "$DST"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MP495-DirectPrint-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
