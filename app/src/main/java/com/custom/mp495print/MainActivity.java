@@ -1046,6 +1046,23 @@ synchronized (NATIVE_LOCK) {
 gr = nativePrintPage("", buf.array(), w2, h2, nativeBlack, qBase + (ws ? "|w" : "|g") + (printBorderless ? "b" : ""), media, xmlDir);
 raster = nativeTakeStream();
 }
+CanonIvec.rasterReady = false;
+if (raster != null && printBorderless && gr.startsWith("OK")) {
+// без полей: свой растр по образцу драйвера Canon вместо растра Gutenprint
+showLog("Готовлю растр без полей...");
+final Bitmap shb = sheet;
+final int sbw = shb.getWidth(), sbh = shb.getHeight();
+byte[] body = BorderlessRaster.build(new BorderlessRaster.Rows() {
+public int width() { return sbw; }
+public int height() { return sbh; }
+public void row(int y, int[] out) { shb.getPixels(out, 0, sbw, 0, y, sbw, 1); }
+}, photo);
+byte[] spliced = CanonIvec.spliceRaster(raster, body);
+if (spliced != null) {
+raster = spliced;
+CanonIvec.rasterReady = true;
+}
+}
 if (raster != null && gr.startsWith("OK")) {
 String rr = CanonIvec.printRaster(ip, raster, qBase.equals("draft") ? 1 : (qBase.equals("high") ? 3 : 2), nativeBlack, photo, pageWhite, CanonIvec.nextJobId(), this::showLog);
 return rr + "\n" + gr;

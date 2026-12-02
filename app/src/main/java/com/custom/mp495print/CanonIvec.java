@@ -146,8 +146,12 @@ final class CanonIvec {
                 c.note("отрезан XML в конце потока: " + (stream.length - cut) + " байт");
                 stream = t;
             }
-            stream = patchRasterHeader(stream, qualityLevel, mono, photo, c);
-            if (!mono) stream = processColorRows(stream, borderless, c);
+            if (rasterReady) {
+                c.note("без полей: растр построен в программе по образцу драйвера Canon (CMY, 600 dpi, окно 5093x7182)");
+            } else {
+                stream = patchRasterHeader(stream, qualityLevel, mono, photo, c);
+                if (!mono) stream = processColorRows(stream, borderless, c);
+            }
             StringBuilder head = new StringBuilder();
             for (int i = 0; i < Math.min(48, stream.length); i++) head.append(String.format(Locale.US, "%02x ", stream[i] & 0xff));
             c.note("начало потока: " + head);
@@ -665,6 +669,33 @@ final class CanonIvec {
                 + "<ivec:param_set servicetype=\"print\"><ivec:jobID>" + id + "</ivec:jobID>"
                 + "<vcn:ijoperation>ModeShift</vcn:ijoperation><vcn:ijmode>1</vcn:ijmode>"
                 + "</ivec:param_set></ivec:contents></cmd>";
+    }
+
+    /** Растр уже полностью готов (без полей: строится в BorderlessRaster) - заголовок не трогать. */
+    static volatile boolean rasterReady = false;
+
+    /** Заменяет в потоке Gutenprint заголовок и строки растра на готовые (body), оставляя обёртку BJL и хвост. */
+    static byte[] spliceRaster(byte[] st, byte[] body) {
+        int bj = -1;
+        for (int i = 0; i + 6 <= st.length; i++) {
+            if (st[i] == 'B' && st[i + 1] == 'J' && st[i + 2] == 'L' && st[i + 3] == 'E' && st[i + 4] == 'N' && st[i + 5] == 'D') { bj = i; break; }
+        }
+        int start = -1;
+        for (int i = Math.max(0, bj); i + 1 < st.length; i++) {
+            if ((st[i] & 0xff) == 0x1b && st[i + 1] == 0x28) { start = i; break; }
+        }
+        if (bj < 0 || start < 0) return null;
+        int o = start;
+        while (o + 5 <= st.length && (st[o] & 0xff) == 0x1b && st[o + 1] == 0x28) {
+            int len = (st[o + 3] & 0xff) | ((st[o + 4] & 0xff) << 8);
+            if (o + 5 + len > st.length) break;
+            o += 5 + len;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(start + body.length + (st.length - o));
+        out.write(st, 0, start);
+        out.write(body, 0, body.length);
+        out.write(st, o, st.length - o);
+        return out.toByteArray();
     }
 
     /** Печать без полей (только JPEG-путь): задаётся перед печатью из MainActivity. */
