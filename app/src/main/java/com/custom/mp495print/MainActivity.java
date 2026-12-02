@@ -111,9 +111,6 @@ public class MainActivity extends AppCompatActivity {
     private Spinner spColorMode;
     private Button btnCancel;
     private String lastReport = "";
-    // ОТЛАДКА: полный отчёт внизу экрана (потом убрать)
-    private TextView tvReport;
-    private Button btnCopyReport;
     private String lastShort = "";
     private boolean showingFull = false;
     private final Runnable hideStatus = () -> tvLog.setVisibility(View.GONE);
@@ -226,6 +223,7 @@ public class MainActivity extends AppCompatActivity {
 
         ivPreview = new ImageView(this);
         ivPreview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        ivPreview.setOnLongClickListener(v -> { copyReport(); return true; });
         ivPreview.setLayoutParams(new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER
         ));
@@ -347,39 +345,6 @@ setCancelActive(false);
 tvLog.setVisibility(View.VISIBLE);
 tvLog.setText("Прерываю печать...");
 });
-// ОТЛАДКА: полный отчёт последней печати + кнопка копирования (потом убрать)
-btnCopyReport = makeButton("Скопировать отчёт", cardDark, textLight);
-btnCopyReport.setBackground(makeBox(cardDark, borderGray, 8));
-LinearLayout.LayoutParams lpCopy = new LinearLayout.LayoutParams(
-LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-);
-lpCopy.setMargins(0, 0, 0, 12);
-btnCopyReport.setLayoutParams(lpCopy);
-btnCopyReport.setVisibility(View.GONE);
-btnCopyReport.setOnClickListener(v -> {
-try {
-android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-cm.setPrimaryClip(android.content.ClipData.newPlainText("MP495 отчёт", lastReport));
-toast("Отчёт скопирован");
-} catch (Throwable t) {
-toast("Не удалось скопировать: " + t.getMessage());
-}
-});
-layout.addView(btnCopyReport);
-tvReport = new TextView(this);
-tvReport.setTextIsSelectable(true);
-tvReport.setTextColor(textLight);
-tvReport.setTextSize(11f);
-tvReport.setTypeface(android.graphics.Typeface.MONOSPACE);
-tvReport.setBackground(makeBox(cardDark, borderGray, 8));
-tvReport.setPadding(20, 16, 20, 16);
-tvReport.setVisibility(View.GONE);
-LinearLayout.LayoutParams lpRep = new LinearLayout.LayoutParams(
-LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-);
-lpRep.setMargins(0, 0, 0, 20);
-tvReport.setLayoutParams(lpRep);
-layout.addView(tvReport);
 tvLog = new TextView(this);
 tvLog.setTextIsSelectable(true);
 tvLog.setTextColor(textLight);
@@ -390,14 +355,9 @@ tvLog.setVisibility(View.GONE);
 tvLog.setTextIsSelectable(false);
 tvLog.setPadding(24, 12, 24, 12);
 tvLog.setMaxLines(4);
-tvLog.setOnLongClickListener(v -> {
-if (lastReport != null && !lastReport.isEmpty()) {
-showingFull = !showingFull;
-tvLog.setMaxLines(showingFull ? 12 : 4);
-tvLog.setText(showingFull ? lastReport : lastShort);
-}
-return true;
-});
+// долгое нажатие на статус (или на окно предпросмотра, когда статус уже скрылся) -
+// полный отчёт последней печати копируется в буфер обмена
+tvLog.setOnLongClickListener(v -> { copyReport(); return true; });
 LinearLayout.LayoutParams lpLog = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
 lpLog.setMargins(0, 0, 0, 8);
 tvLog.setLayoutParams(lpLog);
@@ -541,9 +501,6 @@ runOnUiThread(() -> {
 getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 lastReport = out;
 lastShort = shortOut;
-tvReport.setText(out);
-tvReport.setVisibility(View.VISIBLE);
-btnCopyReport.setVisibility(View.VISIBLE);
 tvLog.setVisibility(View.VISIBLE);
 tvLog.setText(shortOut);
 tvLog.removeCallbacks(hideStatus);
@@ -1127,6 +1084,19 @@ if ((r[i] & 255) == 0x1b && r[i + 1] == 0x28 && r[i + 2] == 0x46) { start = i; b
 long ff = 0; long n = Math.max(1, r.length - start);
 for (int i = start; i < r.length; i++) if ((r[i] & 255) == 0xff) ff++;
 return ff * 100.0 / n > 3.0;
+}
+private void copyReport() {
+if (lastReport == null || lastReport.isEmpty()) {
+toast("Отчёта пока нет - сначала напечатайте");
+return;
+}
+try {
+android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+cm.setPrimaryClip(android.content.ClipData.newPlainText("MP495 отчёт", lastReport));
+toast("Отчёт скопирован в буфер обмена");
+} catch (Throwable t) {
+toast("Не удалось скопировать: " + t.getMessage());
+}
 }
 private void showLog(String s) {
 runOnUiThread(() -> { tvLog.setVisibility(View.VISIBLE); tvLog.setText(s); });
