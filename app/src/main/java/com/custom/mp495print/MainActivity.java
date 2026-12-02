@@ -86,6 +86,14 @@ public class MainActivity extends AppCompatActivity {
 
     private Uri selectedUri = null;
     private Bitmap previewSourceBitmap = null;
+    /** Реальная ширина первой картинки в мм (по DPI файла / размеру страницы PDF), -1 если неизвестна. */
+    private float previewSourceMm = -1f;
+    /** Ширина последней загруженной в этом потоке картинки/страницы в мм. */
+    private static final ThreadLocal<Float> LAST_MM = new ThreadLocal<>();
+    /** Без полей: класть краски как при печати с полями ("Ярче"), а не экономно, как Canon. */
+    private volatile boolean borderlessBoost = false;
+    private Spinner spBorderlessInk;
+    private TextView tvBorderlessInkLabel;
     private Uri selectedUri2 = null;
     private Bitmap previewSourceBitmap2 = null;
     private String name1 = "";
@@ -299,15 +307,22 @@ public class MainActivity extends AppCompatActivity {
         }, cardDark, borderGray, textLight);
 
         spPhotoFit = addDropdown(layout, "Подбор размера:", new String[]{
-                "На всю страницу (Вписать целиком)",
-                "Заполнить лист (Без белых полос)",
-                "По центру (1:1 без растяжения)"
+                "Вписать целиком (без обрезки)",
+                "Заполнить (обрезать края)",
+                "Реальный размер (по DPI файла)"
 }, cardDark, borderGray, textLight);
 spMargins = addDropdown(layout, "Поля страниц:", new String[]{
 "Обычные (6 мм)",
 "Узкие (3 мм)",
 "Без полей (0 мм)"
 }, cardDark, borderGray, textLight);
+spBorderlessInk = addDropdown(layout, "Краска без полей:", new String[]{
+"Как Canon (экономно)",
+"Ярче (как с полями)"
+}, cardDark, borderGray, textLight);
+tvBorderlessInkLabel = (TextView) layout.getChildAt(layout.indexOfChild(spBorderlessInk) - 1);
+spBorderlessInk.setVisibility(View.GONE);
+tvBorderlessInkLabel.setVisibility(View.GONE);
 Button btnPrint = makeButton("ПЕЧАТАТЬ", accentBlue, Color.WHITE);
 btnPrint.setTextSize(16f);
 btnPrint.setTypeface(null, Typeface.BOLD);
@@ -414,6 +429,8 @@ boolean bl = (position == 2);
 if (bl) spQuality.setSelection(0);
 spQuality.setEnabled(!bl);
 spQuality.setAlpha(bl ? 0.5f : 1f);
+spBorderlessInk.setVisibility(bl ? View.VISIBLE : View.GONE);
+tvBorderlessInkLabel.setVisibility(bl ? View.VISIBLE : View.GONE);
 updatePreview();
 }
 @Override
@@ -485,6 +502,7 @@ int qPos = spQuality.getSelectedItemPosition();
 final String q = ((qPos == 1) ? "draft" : (qPos == 2 ? "high" : "standard")) + "|w";
 final int fitMode = spPhotoFit.getSelectedItemPosition();
 final int marginIdx = spMargins.getSelectedItemPosition();
+borderlessBoost = spBorderlessInk.getSelectedItemPosition() == 1;
 final int copies = copiesCount;
 btnPrint.setEnabled(false);
 setCancelActive(true);
@@ -697,11 +715,13 @@ bmp = loadImage(uri, 1200);
 }
 } catch (Exception ignored) {}
 final Bitmap loaded = bmp;
+final Float mmLoaded = LAST_MM.get();
 runOnUiThread(() -> {
 if (previewSourceBitmap != null && !previewSourceBitmap.isRecycled()) {
 previewSourceBitmap.recycle();
 }
 previewSourceBitmap = loaded;
+previewSourceMm = mmLoaded != null ? mmLoaded : -1f;
 updateSecondUi();
 updatePreview();
 });
@@ -771,8 +791,7 @@ private void drawFitted(Canvas canvas, Bitmap src, RectF slot, int fitMode) {
 float sw = src.getWidth(), sh = src.getHeight();
 float scale;
 if (fitMode == 1) scale = Math.max(slot.width() / sw, slot.height() / sh);
-else if (fitMode == 2) scale = Math.min(1.0f, Math.min(slot.width() / sw, slot.height() / sh));
-else scale = Math.min(slot.width() / sw, slot.height() / sh);
+else scale = Math.min(slot.width() / sw, slot.height() / sh);   // "вписать"; реальный размер для двух картинок = вписать
 float dw = sw * scale, dh = sh * scale;
 float l = slot.left + (slot.width() - dw) / 2f;
 float t = slot.top + (slot.height() - dh) / 2f;
@@ -855,12 +874,13 @@ sheetW = sheetH;
 sheetH = tmp;
 }
 float ppm2 = Math.min(sheetW, sheetH) / paperWidthMm(paperIdx);
-Bitmap previewSheet = composeSheet(srcForPreview, sheetW, sheetH, false, blackOnly, fitMode, marginIdx, ppm2);
+Bitmap previewSheet = composeSheet(srcForPreview, sheetW, sheetH, false, blackOnly, fitMode, marginIdx, ppm2,
+composite != null ? -1f : previewSourceMm);
 if (composite != null) composite.recycle();
 ivPreview.setImageBitmap(previewSheet);
 }
 private Bitmap composeSheet(Bitmap src, int targetW, int targetH, boolean rotateToPortrait,
-boolean blackOnly, int fitMode, int marginIdx, float pxPerMm) {
+boolean blackOnly, int fitMode, int marginIdx, float pxPerMm, float srcWidthMm) {
 Bitmap sheet = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
 Canvas canvas = new Canvas(sheet);
 canvas.drawColor(Color.WHITE);
@@ -876,7 +896,10 @@ float scale;
 if (fitMode == 1) {
 scale = Math.max(availW / srcW, availH / srcH);
 } else if (fitMode == 2) {
-scale = Math.min(1.0f, Math.min(availW / srcW, availH / srcH));
+// реальный размер: ширина картинки в мм из файла (DPI, для PDF - размер страницы);
+// если не помещается в лист с полями - уменьшается до вписанного размера
+float fit = Math.min(availW / srcW, availH / srcH);
+scale = srcWidthMm > 0 ? Math.min(fit, srcWidthMm * pxPerMm / srcW) : fit;
 } else {
 scale = Math.min(availW / srcW, availH / srcH);
 }
@@ -979,7 +1002,7 @@ if (a == null || b == null) return "Не удалось декодировать
 Bitmap comp = buildComposite(a, b, baseW, baseH, orientMode, fitMode, marginIdx, baseW / paperWidthMm(paperIdx));
 a.recycle();
 b.recycle();
-last = layoutAndPrintBitmap(comp, ip, blackOnly, orientMode, baseW, baseH, quality, media, 0, 2, xmlDir);
+last = layoutAndPrintBitmap(comp, ip, blackOnly, orientMode, baseW, baseH, quality, media, 0, 2, xmlDir, -1f);
 if (!last.startsWith("OK")) return last;
 if (copy < copies) { showLog("Пауза перед следующей копией..."); pauseBetweenJobs(); }
 }
@@ -994,7 +1017,8 @@ int total = renderer.getPageCount();
 for (int i = 0; i < total; i++) {
 showLog("Подготовка печати: копия " + copy + " из " + copies + ", страница " + (i + 1) + " из " + total + "...");
 Bitmap rawPage = renderPdfPage(renderer, i, baseW, baseH);
-last = layoutAndPrintBitmap(rawPage, ip, blackOnly, orientMode, baseW, baseH, quality, media, fitMode, marginIdx, xmlDir);
+Float pageMm = LAST_MM.get();
+last = layoutAndPrintBitmap(rawPage, ip, blackOnly, orientMode, baseW, baseH, quality, media, fitMode, marginIdx, xmlDir, pageMm != null ? pageMm : -1f);
 if (!last.startsWith("OK")) return last;
 if (i + 1 < total || copy < copies) { showLog("Пауза перед следующей страницей..."); pauseBetweenJobs(); }
 }
@@ -1005,7 +1029,8 @@ pfd.close();
 showLog("Подготовка печати" + (copies > 1 ? ": копия " + copy + " из " + copies : "") + "...");
 Bitmap bmp = loadImage(uri, baseH);
 if (bmp == null) return "Не удалось декодировать изображение";
-last = layoutAndPrintBitmap(bmp, ip, blackOnly, orientMode, baseW, baseH, quality, media, fitMode, marginIdx, xmlDir);
+Float imgMm = LAST_MM.get();
+last = layoutAndPrintBitmap(bmp, ip, blackOnly, orientMode, baseW, baseH, quality, media, fitMode, marginIdx, xmlDir, imgMm != null ? imgMm : -1f);
 if (!last.startsWith("OK")) return last;
 if (copy < copies) { showLog("Пауза перед следующей копией..."); pauseBetweenJobs(); }
 }
@@ -1017,7 +1042,7 @@ try { Thread.sleep(4000); } catch (InterruptedException e) { Thread.currentThrea
 }
 private String layoutAndPrintBitmap(Bitmap src, String ip, boolean blackOnly, int orientMode,
 int baseW, int baseH, String quality, String media,
-int fitMode, int marginIdx, String xmlDir) {
+int fitMode, int marginIdx, String xmlDir, float srcWidthMm) {
 Bitmap sheet = null;
 try {
 boolean landscape = (orientMode == 2) ||
@@ -1025,7 +1050,7 @@ boolean landscape = (orientMode == 2) ||
 int targetW = landscape ? baseH : baseW;
 int targetH = landscape ? baseW : baseH;
 CanonIvec.borderless = printBorderless;
-sheet = composeSheet(src, targetW, targetH, landscape, blackOnly, fitMode, marginIdx, Math.min(baseW, baseH) / (baseW == 1181 ? 101.6f : (baseW == 1748 ? 148f : 210f)));
+sheet = composeSheet(src, targetW, targetH, landscape, blackOnly, fitMode, marginIdx, Math.min(baseW, baseH) / (baseW == 1181 ? 101.6f : (baseW == 1748 ? 148f : 210f)), srcWidthMm);
 src.recycle();
 // Цвет, качество "стандарт": как Canon PRINT - отправляем JPEG, цвет и растр делает сам принтер
 // Без полей - растр, как драйвер Canon: цветные чернила CMY, стандартное качество
@@ -1056,7 +1081,7 @@ byte[] body = BorderlessRaster.build(new BorderlessRaster.Rows() {
 public int width() { return sbw; }
 public int height() { return sbh; }
 public void row(int y, int[] out) { shb.getPixels(out, 0, sbw, 0, y, sbw, 1); }
-}, photo);
+}, photo, borderlessBoost);
 byte[] spliced = CanonIvec.spliceRaster(raster, body);
 if (spliced != null) {
 raster = spliced;
@@ -1114,6 +1139,7 @@ int w = Math.max(1, Math.round(page.getWidth() * scale));
 int h = Math.max(1, Math.round(page.getHeight() * scale));
 Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
 bmp.eraseColor(Color.WHITE);
+LAST_MM.set(page.getWidth() / 72f * 25.4f);   // размер страницы PDF в пунктах (1/72 дюйма)
 Matrix m = new Matrix();
 m.setScale(scale, scale);
 page.render(bmp, null, m, PdfRenderer.Page.RENDER_MODE_FOR_PRINT);
@@ -1157,7 +1183,75 @@ Bitmap rotated = Bitmap.createBitmap(raw, 0, 0, raw.getWidth(), raw.getHeight(),
 if (rotated != raw) raw.recycle();
 raw = rotated;
 }
+int dispW = (degrees == 90 || degrees == 270) ? bounds.outHeight : bounds.outWidth;
+float dpi = readDpi(uri);
+LAST_MM.set(dispW / dpi * 25.4f);
 return raw;
+}
+
+/**
+ * DPI картинки из файла: EXIF (XResolution), JFIF (JPEG) или pHYs (PNG).
+ * Если в файле не указано - 96 dpi, как принимают Windows и большинство программ печати.
+ */
+private float readDpi(Uri uri) {
+float dpi = -1f;
+try (InputStream in = getContentResolver().openInputStream(uri)) {
+if (in != null) {
+ExifInterface ex = new ExifInterface(in);
+double xr = ex.getAttributeDouble(ExifInterface.TAG_X_RESOLUTION, -1);
+int unit = ex.getAttributeInt(ExifInterface.TAG_RESOLUTION_UNIT, 2);
+if (xr > 0) dpi = (float) (unit == 3 ? xr * 2.54 : xr);
+}
+} catch (Exception ignored) { }
+if (dpi <= 0) {
+try (InputStream in = getContentResolver().openInputStream(uri)) {
+if (in != null) {
+byte[] h = new byte[65536];
+int n = 0, r;
+while (n < h.length && (r = in.read(h, n, h.length - n)) > 0) n += r;
+dpi = headerDpi(h, n);
+}
+} catch (Exception ignored) { }
+}
+if (dpi < 30f || dpi > 2400f) dpi = 96f;
+return dpi;
+}
+
+private static float headerDpi(byte[] h, int n) {
+// JPEG JFIF: FF D8 FF E0 len 'J''F''I''F' 0 ver(2) units(1) Xdensity(2) Ydensity(2)
+if (n > 18 && (h[0] & 0xff) == 0xFF && (h[1] & 0xff) == 0xD8) {
+int i = 2;
+while (i + 4 < n && (h[i] & 0xff) == 0xFF) {
+int mk = h[i + 1] & 0xff;
+int len = ((h[i + 2] & 0xff) << 8) | (h[i + 3] & 0xff);
+if (mk == 0xE0 && i + 16 < n && h[i + 4] == 'J' && h[i + 5] == 'F' && h[i + 6] == 'I' && h[i + 7] == 'F') {
+int units = h[i + 11] & 0xff;
+int xd = ((h[i + 12] & 0xff) << 8) | (h[i + 13] & 0xff);
+if (units == 1) return xd;
+if (units == 2) return xd * 2.54f;
+return -1f;
+}
+if (mk == 0xDA) break;
+i += 2 + len;
+}
+}
+// PNG pHYs: пиксели на метр
+if (n > 33 && (h[0] & 0xff) == 0x89 && h[1] == 'P' && h[2] == 'N' && h[3] == 'G') {
+int i = 8;
+while (i + 12 <= n) {
+int len = ((h[i] & 0xff) << 24) | ((h[i + 1] & 0xff) << 16) | ((h[i + 2] & 0xff) << 8) | (h[i + 3] & 0xff);
+if (h[i + 4] == 'p' && h[i + 5] == 'H' && h[i + 6] == 'Y' && h[i + 7] == 's' && i + 17 <= n) {
+long ppm = ((h[i + 8] & 0xffL) << 24) | ((h[i + 9] & 0xffL) << 16) | ((h[i + 10] & 0xffL) << 8) | (h[i + 11] & 0xffL);
+int unit = h[i + 16] & 0xff;
+if (unit == 1 && ppm > 0) return ppm * 0.0254f;
+return -1f;
+}
+if (h[i + 4] == 'I' && h[i + 5] == 'D' && h[i + 6] == 'A' && h[i + 7] == 'T') break;
+if (len < 0 || len > n) break;
+i += 12 + len;
+}
+}
+return -1f;
 }
 private Spinner addDropdown(LinearLayout parent, String label, String[] items, int bg, int border, int textColor) {
 TextView tv = new TextView(this);

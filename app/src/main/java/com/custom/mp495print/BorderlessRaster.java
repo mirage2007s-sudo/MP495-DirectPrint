@@ -70,14 +70,25 @@ final class BorderlessRaster {
         return o.toByteArray();
     }
 
+    /**
+     * "Ярче": во сколько раз больше точек каждой краски кладёт драйвер Canon при печати С полями
+     * (тот же участок той же картинки, цвет, обычное качество): C 0.39/0.21, M 0.12/0.07, Y 0.18/0.08.
+     */
+    private static final double[] BOOST = {1.84, 1.69, 2.26};
+
     /** Доли точек C, M, Y (0..1) для цвета r, g, b (0..1). */
     static void inks(double r, double g, double b, double[] out) {
+        inks(r, g, b, out, false);
+    }
+
+    static void inks(double r, double g, double b, double[] out, boolean boost) {
         double ic = 1 - r, im = 1 - g, iy = 1 - b;
         double k = Math.min(ic, Math.min(im, iy));
         double[] x = {ic - k, im - k, iy - k};
         for (int i = 0; i < 3; i++) {
             double v = NEUTRAL[i][0] * k + NEUTRAL[i][1] * k * k + NEUTRAL[i][2] * k * k * k
                     + CHROMA[i][0] * x[i] + CHROMA[i][1] * x[i] * x[i];
+            if (boost) v *= BOOST[i];
             out[i] = v < 0 ? 0 : (v > 1 ? 1 : v);
         }
     }
@@ -87,10 +98,10 @@ final class BorderlessRaster {
      * (как у драйвера: края уходят за лист). Растрирование - диффузия ошибки (Floyd-Steinberg, змейкой).
      */
     static byte[] build(Rows src) {
-        return build(src, false);
+        return build(src, false, false);
     }
 
-    static byte[] build(Rows src, boolean photo) {
+    static byte[] build(Rows src, boolean photo, boolean boost) {
         int sw = src.width(), sh = src.height();
         int[] xmap = new int[W];
         for (int x = 0; x < W; x++) xmap[x] = Math.min(sw - 1, (int) ((x + 0.5) * sw / W));
@@ -112,7 +123,7 @@ final class BorderlessRaster {
                 src.row(sy, argb);
                 for (int i = 0; i < sw; i++) {
                     int p = argb[i];
-                    inks(((p >> 16) & 0xff) / 255.0, ((p >> 8) & 0xff) / 255.0, (p & 0xff) / 255.0, t);
+                    inks(((p >> 16) & 0xff) / 255.0, ((p >> 8) & 0xff) / 255.0, (p & 0xff) / 255.0, t, boost);
                     cov[0][i] = (float) t[0]; cov[1][i] = (float) t[1]; cov[2][i] = (float) t[2];
                 }
                 cachedRow = sy;
